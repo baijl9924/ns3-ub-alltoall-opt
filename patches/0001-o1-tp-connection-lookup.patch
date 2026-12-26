@@ -1,0 +1,130 @@
+diff --git a/src/unified-bus/examples/ub-case-runner.cc b/src/unified-bus/examples/ub-case-runner.cc
+index 917e5af..bf1b216 100644
+--- a/src/unified-bus/examples/ub-case-runner.cc
++++ b/src/unified-bus/examples/ub-case-runner.cc
+@@ -26,6 +26,7 @@
+ #include <sstream>
+ #include <string>
+ #include <tuple>
++#include <unordered_map>
+ 
+ #ifdef NS3_MPI
+ #include "ns3/mpi-interface.h"
+@@ -757,9 +758,51 @@ uint32_t ActivateTrafficFromConfig(const std::string& configPath,
+     std::vector<Ptr<UbApp>> sourceApps;
+     using PlannedConnectionKey =
+         std::tuple<uint32_t, uint32_t, bool, uint32_t, bool, uint32_t, uint8_t>;
+-    std::map<PlannedConnectionKey, std::vector<UbLifecycleResourceIdentity>> driverOwnedConnections;
++    using NodePairPriorityKey = std::tuple<uint32_t, uint32_t, uint8_t>;
++    struct NodePairPriorityHash
++    {
++        size_t operator()(const NodePairPriorityKey& k) const noexcept
++        {
++            uint64_t h = static_cast<uint64_t>(std::get<0>(k)) * 0x9e3779b97f4a7c15ULL;
++            h ^= static_cast<uint64_t>(std::get<1>(k)) * 0xbf58476d1ce4e5b9ULL;
++            h ^= static_cast<uint64_t>(std::get<2>(k)) * 0x94d049bb133111ebULL;
++            h ^= h >> 30;
++            return static_cast<size_t>(h);
++        }
++    };
++    struct PlannedConnectionKeyHash
++    {
++        size_t operator()(const PlannedConnectionKey& k) const noexcept
++        {
++            uint64_t h = static_cast<uint64_t>(std::get<0>(k)) * 0x9e3779b97f4a7c15ULL;
++            h ^= static_cast<uint64_t>(std::get<1>(k)) * 0xbf58476d1ce4e5b9ULL;
++            h ^= (static_cast<uint64_t>(std::get<2>(k)) << 32) ^ std::get<3>(k);
++            h *= 0x94d049bb133111ebULL;
++            h ^= (static_cast<uint64_t>(std::get<4>(k)) << 32) ^ std::get<5>(k);
++            h ^= static_cast<uint64_t>(std::get<6>(k)) << 48;
++            return static_cast<size_t>(h);
++        }
++    };
++    std::unordered_map<PlannedConnectionKey,
++                       std::vector<UbLifecycleResourceIdentity>,
++                       PlannedConnectionKeyHash>
++        driverOwnedConnections;
++    // Secondary O(1) index by unordered (node pair, priority) to avoid O(T^2) scans at 512+ cards.
++    std::unordered_map<NodePairPriorityKey,
++                       std::vector<UbLifecycleResourceIdentity>,
++                       NodePairPriorityHash>
++        driverOwnedByNodePair;
++    const auto makeNodePairKey = [](uint32_t a, uint32_t b, uint8_t prio) {
++        return a <= b ? NodePairPriorityKey{a, b, prio} : NodePairPriorityKey{b, a, prio};
++    };
+     const auto findDriverOwnedConnections = [&](const TrafficRecordView& record) {
+         std::vector<UbLifecycleResourceIdentity> identities;
++        const auto bucketIt =
++            driverOwnedByNodePair.find(makeNodePairKey(record.sourceNode, record.destNode, record.priority));
++        if (bucketIt == driverOwnedByNodePair.end())
++        {
++            return identities;
++        }
+         const auto matchesTraffic = [&](const Connection& connection) {
+             if (connection.priority != record.priority ||
+                 !((connection.node1 == record.sourceNode && connection.node2 == record.destNode) ||
+@@ -775,30 +818,26 @@ uint32_t ActivateTrafficFromConfig(const std::string& configPath,
+                    (!record.hasDstPortId || destinationPort == record.dstPortId);
+         };
+ 
+-        for (const auto& [unusedKey, reserved] : driverOwnedConnections)
++        for (const auto& identity : bucketIt->second)
+         {
+-            (void)unusedKey;
+-            for (const auto& identity : reserved)
++            Ptr<Node> ownerNode = NodeList::GetNode(identity.ownerNodeId);
++            Ptr<UbController> ownerController = ownerNode->GetObject<UbController>();
++            if (ownerController == nullptr)
+             {
+-                Ptr<Node> ownerNode = NodeList::GetNode(identity.ownerNodeId);
+-                Ptr<UbController> ownerController = ownerNode->GetObject<UbController>();
+-                if (ownerController == nullptr)
+-                {
+-                    continue;
+-                }
+-                Connection connection;
+-                if (!ownerController->GetTpConnManager()->TryGetLocalConnection(
+-                        identity.ownerNodeId,
+-                        identity.localId,
+-                        connection) ||
+-                    !matchesTraffic(connection))
+-                {
+-                    continue;
+-                }
+-                if (std::find(identities.begin(), identities.end(), identity) == identities.end())
+-                {
+-                    identities.push_back(identity);
+-                }
++                continue;
++            }
++            Connection connection;
++            if (!ownerController->GetTpConnManager()->TryGetLocalConnection(
++                    identity.ownerNodeId,
++                    identity.localId,
++                    connection) ||
++                !matchesTraffic(connection))
++            {
++                continue;
++            }
++            if (std::find(identities.begin(), identities.end(), identity) == identities.end())
++            {
++                identities.push_back(identity);
+             }
+         }
+         return identities;
+@@ -911,6 +950,15 @@ uint32_t ActivateTrafficFromConfig(const std::string& configPath,
+                         record.hasDstPortId ? record.dstPortId : UINT32_MAX);
+                 }
+                 planned = driverOwnedConnections.emplace(routeKey, identities).first;
++                auto& bucket = driverOwnedByNodePair[makeNodePairKey(
++                    record.sourceNode, record.destNode, record.priority)];
++                for (const auto& identity : identities)
++                {
++                    if (std::find(bucket.begin(), bucket.end(), identity) == bucket.end())
++                    {
++                        bucket.push_back(identity);
++                    }
++                }
+             }
+             UbTrafficGen::Get()->RegisterPlannedTpConnections(record.taskId, planned->second);
+         }
